@@ -11,9 +11,73 @@ The Gemini API key is entered on the Profile page at runtime and never stored in
 
 import streamlit as st
 import pandas as pd
+import numpy as np
 from collections import defaultdict
-from surprise import KNNWithMeans, Dataset, Reader
 from pydantic import BaseModel, Field
+
+# ----------------------------------------------------------------------------
+# Pure-Python KNNWithMeans — drop-in replacement for scikit-surprise.
+# Uses user-based cosine similarity on mean-centered ratings.
+# ----------------------------------------------------------------------------
+class _Pred:
+    def __init__(self, est): self.est = est
+
+class KNNWithMeans:
+    def __init__(self, k=40, verbose=False, **kwargs):
+        self.k = k
+        self._sim_cache = {}
+
+    def fit(self, ratings: pd.DataFrame):
+        """ratings: DataFrame with columns user_id, book_id, rating."""
+        self.user_mean = ratings.groupby("user_id")["rating"].mean().to_dict()
+
+        # user -> {book_id: centered_rating}
+        self._user_centered = {}
+        self._user_norm = {}
+        for uid, grp in ratings.groupby("user_id"):
+            mu = self.user_mean[uid]
+            centered = dict(zip(grp["book_id"], grp["rating"] - mu))
+            self._user_centered[uid] = centered
+            norm = float(np.sqrt(sum(v * v for v in centered.values())))
+            self._user_norm[uid] = norm
+
+        # book -> {user_id: raw_rating}
+        self._item_raters = {}
+        for bid, grp in ratings.groupby("book_id"):
+            self._item_raters[bid] = dict(zip(grp["user_id"], grp["rating"]))
+
+        self._sim_cache = {}
+        return self
+
+    def _sim(self, u, v):
+        key = (u, v) if u < v else (v, u)
+        if key in self._sim_cache:
+            return self._sim_cache[key]
+        uc = self._user_centered.get(u, {})
+        vc = self._user_centered.get(v, {})
+        common = set(uc) & set(vc)
+        if not common:
+            self._sim_cache[key] = 0.0
+            return 0.0
+        dot = sum(uc[i] * vc[i] for i in common)
+        nu, nv = self._user_norm.get(u, 0), self._user_norm.get(v, 0)
+        s = (dot / (nu * nv)) if nu and nv else 0.0
+        self._sim_cache[key] = s
+        return s
+
+    def predict(self, user_id, item_id):
+        mu = self.user_mean.get(user_id, 3.0)
+        raters = self._item_raters.get(item_id, {})
+        if not raters:
+            return _Pred(mu)
+        sims = [(v, self._sim(user_id, v)) for v in raters if v != user_id]
+        sims = sorted(((v, s) for v, s in sims if s > 0), key=lambda x: -x[1])[:self.k]
+        if not sims:
+            return _Pred(mu)
+        num = sum(s * (raters[v] - self.user_mean.get(v, 3.0)) for v, s in sims)
+        denom = sum(abs(s) for _, s in sims)
+        est = mu + (num / denom if denom else 0)
+        return _Pred(max(1.0, min(5.0, est)))
 
 # ----------------------------------------------------------------------------
 # Config
@@ -144,13 +208,9 @@ def load_data():
     return ratings, books
 
 @st.cache_resource
-def fit_model(ratings):
-    reader = Reader(rating_scale=(1, 5))
-    data = Dataset.load_from_df(ratings[["user_id", "book_id", "rating"]], reader)
-    trainset = data.build_full_trainset()
-    model = KNNWithMeans(k=40, sim_options={"name": "cosine", "user_based": True},
-                         verbose=False)
-    model.fit(trainset)
+def fit_model(_ratings):
+    model = KNNWithMeans(k=40)
+    model.fit(_ratings)
     return model
 
 ratings, books = load_data()
