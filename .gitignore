@@ -1,6 +1,9 @@
 # Streamlit secrets — NEVER commit this
 .streamlit/secrets.toml
 
+# Local session data — contains reading list, notes, history
+bookworm_state.json
+
 # Python
 __pycache__/
 *.py[cod]

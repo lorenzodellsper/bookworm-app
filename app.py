@@ -12,7 +12,10 @@ The Gemini API key is entered on the Profile page at runtime and never stored in
 import streamlit as st
 import pandas as pd
 import numpy as np
+import json
+import os
 from collections import defaultdict
+from datetime import date as _date
 from pydantic import BaseModel, Field
 
 # ----------------------------------------------------------------------------
@@ -80,6 +83,49 @@ class KNNWithMeans:
         return _Pred(max(1.0, min(5.0, est)))
 
 # ----------------------------------------------------------------------------
+# State persistence — saves everything to bookworm_state.json next to app.py
+# ----------------------------------------------------------------------------
+_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bookworm_state.json")
+
+def _restore_key(k):
+    """JSON forces dict keys to strings; convert back to int where possible."""
+    try:
+        return int(k)
+    except (ValueError, TypeError):
+        return k
+
+def _load_persisted():
+    if not os.path.exists(_STATE_FILE):
+        return {}
+    try:
+        with open(_STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _save_state():
+    tracker_out = {}
+    for k, v in st.session_state.tracker.items():
+        entry = dict(v)
+        if isinstance(entry.get("start_date"), _date):
+            entry["start_date"] = entry["start_date"].isoformat()
+        tracker_out[str(k)] = entry
+    data = {
+        "theme": st.session_state.theme,
+        "reading_list": {str(k): v for k, v in st.session_state.reading_list.items()},
+        "tracker": tracker_out,
+        "last_picks": st.session_state.get("last_picks", []),
+        "last_candidates": st.session_state.get("last_candidates", []),
+        "last_prefs": st.session_state.get("last_prefs", {}),
+        "recommendation_history": st.session_state.get("recommendation_history", []),
+    }
+    try:
+        with open(_STATE_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+# ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
 USER_ID = 314           # hardcoded demo reader
@@ -119,20 +165,38 @@ THEMES = {
 
 st.set_page_config(page_title="Bookworm", page_icon="📖", layout="centered")
 
-# session defaults
-if "theme" not in st.session_state:
-    st.session_state.theme = "Berry & Cream"
-if "api_key" not in st.session_state:
-    # Load from Streamlit Secrets when deployed; fall back to empty string for local use.
+# session defaults — load from file on first run, then rely on session_state
+if "state_loaded" not in st.session_state:
+    _p = _load_persisted()
+
+    st.session_state.theme = _p.get("theme", "Berry & Cream")
+
+    st.session_state.reading_list = {
+        _restore_key(k): v for k, v in _p.get("reading_list", {}).items()
+    }
+
+    tracker = {}
+    for k, v in _p.get("tracker", {}).items():
+        entry = dict(v)
+        if entry.get("start_date"):
+            try:
+                entry["start_date"] = _date.fromisoformat(entry["start_date"])
+            except Exception:
+                entry["start_date"] = None
+        tracker[_restore_key(k)] = entry
+    st.session_state.tracker = tracker
+
+    st.session_state.last_picks = _p.get("last_picks", [])
+    st.session_state.last_candidates = _p.get("last_candidates", [])
+    st.session_state.last_prefs = _p.get("last_prefs", {})
+    st.session_state.recommendation_history = _p.get("recommendation_history", [])
+
+    # API key: secrets take priority, then empty (manual entry)
     st.session_state.api_key = st.secrets.get("GEMINI_API_KEY", "")
-if "api_key_from_secrets" not in st.session_state:
     st.session_state.api_key_from_secrets = bool(st.secrets.get("GEMINI_API_KEY", ""))
-if "reading_list" not in st.session_state:
-    st.session_state.reading_list = {}
-if "tracker" not in st.session_state:
-    st.session_state.tracker = {}
-if "page" not in st.session_state:
+
     st.session_state.page = "Discover"
+    st.session_state.state_loaded = True
 
 T = THEMES[st.session_state.theme]
 
@@ -329,6 +393,18 @@ if page == "Discover":
                     def _norm(s):
                         return " ".join(str(s).split()).lower()
                     meta_by_title = {_norm(r["title"]): r for _, r in catalog.iterrows()}
+
+                # Archive previous picks into history before replacing
+                if st.session_state.get("last_picks"):
+                    prev = {
+                        "prefs": st.session_state.get("last_prefs", {}),
+                        "picks": st.session_state.last_picks,
+                    }
+                    st.session_state.recommendation_history = (
+                        [prev] + st.session_state.recommendation_history
+                    )
+
+                st.session_state.last_prefs = {"mood": mood, "genre": genre, "era": era}
                 st.session_state.last_candidates = [
                     {"title": r["title"], "authors": r["authors"], "cf_score": r["cf_score"]}
                     for _, r in catalog.iterrows()
@@ -337,7 +413,6 @@ if page == "Discover":
                 for p in picks:
                     meta = meta_by_title.get(_norm(p.title))
                     if meta is None:
-                        # fall back to the title the LLM returned so the pick still shows
                         st.session_state.last_picks.append({
                             "book_id": f"llm_{len(st.session_state.last_picks)}",
                             "title": p.title, "authors": "", "reason": p.reason,
@@ -347,6 +422,7 @@ if page == "Discover":
                             "book_id": int(meta["book_id"]), "title": p.title,
                             "authors": meta["authors"], "reason": p.reason,
                         })
+                _save_state()
             except Exception as e:
                 st.error(f"Something went wrong: {e}")
 
@@ -377,7 +453,28 @@ if page == "Discover":
             else:
                 if st.button("＋ Add to reading list", key=f"add_{pick['book_id']}"):
                     st.session_state.reading_list[pick["book_id"]] = pick
+                    _save_state()
                     st.rerun()
+
+    # Past recommendation sessions — collapsed by default
+    if st.session_state.get("recommendation_history"):
+        st.write("")
+        n = len(st.session_state.recommendation_history)
+        with st.expander(f"📜 Past recommendations ({n} previous session{'s' if n > 1 else ''})"):
+            for i, session in enumerate(st.session_state.recommendation_history):
+                prefs = session.get("prefs", {})
+                label_parts = [prefs[k] for k in ("mood", "genre", "era") if prefs.get(k) and prefs[k] != "No preference"]
+                st.caption("·  ".join(label_parts) if label_parts else "No preference filters")
+                for pick in session.get("picks", []):
+                    st.markdown(f"""
+                    <div class="book-card">
+                      <div class="book-title">{pick['title']}</div>
+                      <div class="book-meta">{pick['authors']}</div>
+                      <div class="book-reason">{pick['reason']}</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                if i < n - 1:
+                    st.divider()
 
 # ----------------------------------------------------------------------------
 # PAGE: My Reading List
@@ -404,11 +501,13 @@ elif page == "My Reading List":
                         "title": book["title"], "authors": book["authors"],
                         "start_date": None, "notes": "", "review": "", "rating": 0,
                     }
+                    _save_state()
                     st.rerun()
             else:
                 c1.caption("📚 In your tracker")
             if c2.button("✕ Remove", key=f"rm_{bid}"):
                 del st.session_state.reading_list[bid]
+                _save_state()
                 st.rerun()
 
 # ----------------------------------------------------------------------------
@@ -432,6 +531,7 @@ elif page == "Tracker":
                 entry["review"] = st.text_area(
                     "Review", value=entry["review"], key=f"review_{bid}",
                     placeholder="Final verdict...")
+        _save_state()  # persist notes/dates/ratings on every render
 
 # ----------------------------------------------------------------------------
 # PAGE: My Reviews
@@ -469,6 +569,7 @@ elif page == "Profile":
                              index=list(THEMES.keys()).index(st.session_state.theme))
     if new_theme != st.session_state.theme:
         st.session_state.theme = new_theme
+        _save_state()
         st.rerun()
     st.caption("Pick the look that suits your mood — the whole app updates instantly.")
 
