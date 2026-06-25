@@ -1,0 +1,27 @@
+# Streamlit secrets — NEVER commit this
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+.env
+.venv/
+venv/
+env/
+
+# Data / large files (already in repo root — adjust if you want to exclude them)
+# *.csv
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
